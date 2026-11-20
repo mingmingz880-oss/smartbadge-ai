@@ -1,0 +1,6 @@
+{
+  "name": "小跟班 - 智能工牌移动助手",
+  "description": "“小跟班”带摄像头、麦克风与墨水屏的智能工牌移动端协同应用，支持语音ASR转写、声纹区分、图文纪要、AI摘要、语言翻译、图文标注、视频模板提示词、报告输出模板、墨水屏图像生成下发及离线云端同步。",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
