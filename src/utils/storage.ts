@@ -2,8 +2,8 @@ import { MeetingRecord, SmartBadgeDevice, SyncStats, EinkCardData } from "../typ
 import { initialDevice, sampleMeetingData, presetMeetingsList, presetEinkCards } from "./presetData";
 
 const STORAGE_KEYS = {
-  MEETINGS: "smartbadge_meetings_v3",
-  ACTIVE_MEETING_ID: "smartbadge_active_meeting_id_v3",
+  MEETINGS: "smartbadge_meetings_v4",
+  ACTIVE_MEETING_ID: "smartbadge_active_meeting_id_v4",
   DEVICE_STATE: "smartbadge_device_state_v1",
   PENDING_SYNC_QUEUE: "smartbadge_sync_queue_v1",
   CUSTOM_EINK_CARDS: "smartbadge_eink_cards_v1",
@@ -20,6 +20,12 @@ export function getStoredMeetings(): MeetingRecord[] {
     }
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length === 0) {
+      saveStoredMeetings(presetMeetingsList);
+      return presetMeetingsList;
+    }
+    // Auto-migrate if corridor meeting is missing to ensure recent dates & corridor records are loaded
+    const hasCorridor = parsed.some((m: any) => m.id === "rec-corridor-quick-sync");
+    if (!hasCorridor) {
       saveStoredMeetings(presetMeetingsList);
       return presetMeetingsList;
     }

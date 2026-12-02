@@ -81,6 +81,50 @@ const SUPPORTED_LANGUAGES = [
   { code: "ru", name: "俄语" },
 ];
 
+type DownloadType = "audio" | "minutes" | "transcript";
+
+function createSampleWavBlob(durationHintSec?: number): Blob {
+  const sampleRate = 8000;
+  const durationSec = durationHintSec && durationHintSec > 0 ? Math.min(3, Math.max(1, Math.round(durationHintSec / 60) || 1)) : 1;
+  const numSamples = sampleRate * durationSec;
+  const dataByteLength = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataByteLength);
+  const view = new DataView(buffer);
+
+  const writeString = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  // RIFF chunk descriptor
+  writeString(0, "RIFF");
+  view.setUint32(4, 36 + dataByteLength, true);
+  writeString(8, "WAVE");
+  // fmt sub-chunk
+  writeString(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // ByteRate
+  view.setUint16(32, 2, true); // BlockAlign
+  view.setUint16(34, 16, true); // BitsPerSample
+  // data sub-chunk
+  writeString(36, "data");
+  view.setUint32(40, dataByteLength, true);
+
+  // Fill with subtle soft audio samples (silent after brief fade-out)
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    const envelope = Math.max(0, 1 - t / durationSec) * 0.15;
+    const sample = Math.sin(2 * Math.PI * 440 * t) * 32767 * envelope * (t < 0.25 ? 1 : 0);
+    view.setInt16(44 + i * 2, Math.round(sample), true);
+  }
+
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
 export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
   meetings,
   activeMeeting,
@@ -127,6 +171,26 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
   const [showNewPlusModal, setShowNewPlusModal] = useState(false);
   const [showDeviceInfoModal, setShowDeviceInfoModal] = useState(false);
   const [pushStatusToast, setPushStatusToast] = useState<string | null>(null);
+  const [openDownloadMenuId, setOpenDownloadMenuId] = useState<string | null>(null);
+  const toastTimerRef = useRef<any>(null);
+
+  // Close download dropdown when clicking outside
+  useEffect(() => {
+    if (!openDownloadMenuId) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target || !target.closest("[data-download-menu]")) {
+        setOpenDownloadMenuId(null);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [openDownloadMenuId]);
+
+  // Close download dropdown when switching between list and detail views
+  useEffect(() => {
+    setOpenDownloadMenuId(null);
+  }, [viewMode]);
 
   // AI Q&A State
   const [qaInput, setQaInput] = useState("");
@@ -207,19 +271,150 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
     return true;
   });
 
-  // Handle download meeting
-  const handleDownloadMeeting = (item: MeetingRecord) => {
-    const content = `# ${item.title} · 会议纪要\n\n**记录日期**: ${item.date || "2026-08-25"}\n**创建人**: ${item.creatorName || "张凯"}\n**音频时长**: ${item.durationText || formatTime(item.durationSec)}\n\n## 一、语音与拍照转写记录\n${item.transcripts.length > 0 ? item.transcripts.map((t) => `[${t.timestamp}] ${t.speakerName}: ${t.formattedText || t.rawText}`).join("\n\n") : "暂无转写记录"}\n\n## 二、AI 核心纪要\n${item.summary?.executiveSummary || "无"}\n\n### 核心决议\n${item.summary?.decisions?.map((d) => `- ${d}`).join("\n") || "无"}\n\n### 关键行动项\n${item.summary?.actionItems?.map((a) => `- [${a.completed ? "x" : " "}] ${a.task} (负责人: ${a.assignee}, 截止: ${a.deadline}, 优先级: ${a.priority})`).join("\n") || "无"}`;
-    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  const showToast = (msg: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setPushStatusToast(msg);
+    toastTimerRef.current = setTimeout(() => setPushStatusToast(null), 2500);
+  };
+
+  // Trigger file download helper
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${item.title}_会议纪要.md`;
+    a.download = filename;
+    document.body.appendChild(a);
     a.click();
+    document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    setPushStatusToast(`📥 已成功下载《${item.title}》会议纪要 Markdown`);
-    setTimeout(() => setPushStatusToast(null), 2500);
   };
+
+  // Handle download meeting (原录音 / AI 纪要 / 转写文本)
+  const handleDownloadMeeting = (item: MeetingRecord, type: DownloadType) => {
+    setOpenDownloadMenuId(null);
+    const recordDate = item.date || "2026-11-24";
+    const creator = item.creatorName || "张凯";
+    const duration = item.durationText || formatTime(item.durationSec);
+
+    if (type === "audio") {
+      const wavBlob = createSampleWavBlob(item.durationSec);
+      triggerBlobDownload(wavBlob, `${item.title}_原录音.wav`);
+      showToast(`🎵 已下载《${item.title}》原录音 (WAV)`);
+      return;
+    }
+
+    if (type === "minutes") {
+      const attendeesLine = item.summary?.attendeesText
+        ? `**参会人员**: ${item.summary.attendeesText}\n`
+        : "";
+      const keyPointsSection =
+        item.summary?.keyPoints && item.summary.keyPoints.length > 0
+          ? `## 二、核心要点\n${item.summary.keyPoints.map((p) => `- ${p}`).join("\n")}\n\n`
+          : "";
+      const chaptersSection =
+        item.chapters && item.chapters.length > 0
+          ? `## 五、章节脉络\n${item.chapters.map((c) => `- **[${c.timestamp}] ${c.title}**：${c.summary}`).join("\n")}\n`
+          : "";
+
+      const content = `# ${item.title} · AI 会议纪要\n\n**记录日期**: ${recordDate}\n**创建人**: ${creator}\n**音频时长**: ${duration}\n${attendeesLine}\n## 一、执行摘要\n${item.summary?.executiveSummary || "暂无 AI 纪要摘要，可在详情页点击「重新生成纪要」生成。"}\n\n${keyPointsSection}## 三、核心决议\n${item.summary?.decisions?.length ? item.summary.decisions.map((d) => `- ${d}`).join("\n") : "无"}\n\n## 四、关键行动项\n${item.summary?.actionItems?.length ? item.summary.actionItems.map((a) => `- [${a.completed ? "x" : " "}] ${a.task} (负责人: ${a.assignee}, 截止: ${a.deadline}, 优先级: ${a.priority})`).join("\n") : "无"}\n\n${chaptersSection}`.trimEnd();
+
+      const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+      triggerBlobDownload(blob, `${item.title}_AI纪要.md`);
+      showToast(`📝 已下载《${item.title}》AI 纪要 (Markdown)`);
+      return;
+    }
+
+    // type === "transcript"
+    const header = `${item.title} · 语音转写文本\n记录日期：${recordDate}\n创建人：${creator}\n音频时长：${duration}\n${"=".repeat(36)}\n\n`;
+    const body =
+      item.transcripts.length > 0
+        ? item.transcripts
+            .map((t) => {
+              const tagText = t.tag ? ` (${t.tag})` : "";
+              const mainLine = `[${t.timestamp}] ${t.speakerName}${tagText}: ${t.formattedText || t.rawText}`;
+              const transLines = t.translations
+                ? Object.entries(t.translations)
+                    .map(([lang, text]) => `    [${lang.toUpperCase()}] ${text}`)
+                    .join("\n")
+                : "";
+              return transLines ? `${mainLine}\n${transLines}` : mainLine;
+            })
+            .join("\n\n")
+        : "暂无转写记录";
+
+    const blob = new Blob([header + body], { type: "text/plain;charset=utf-8" });
+    triggerBlobDownload(blob, `${item.title}_语音转写.txt`);
+    showToast(`📄 已下载《${item.title}》转写文本 (TXT)`);
+  };
+
+  // Reusable download dropdown menu
+  const renderDownloadDropdown = (item: MeetingRecord, openUpward = false) => (
+    <div
+      data-download-menu="true"
+      onClick={(e) => e.stopPropagation()}
+      className={`absolute right-0 ${
+        openUpward ? "bottom-full mb-1.5" : "top-full mt-1.5"
+      } w-48 bg-white rounded-xl shadow-xl border border-slate-200/90 py-1.5 z-50 text-left`}
+    >
+      <div className="px-3 py-1 text-[10px] font-semibold text-slate-400 tracking-wide">
+        选择下载内容
+      </div>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          handleDownloadMeeting(item, "audio");
+        }}
+        className="w-full px-3 py-2 flex items-center space-x-2.5 hover:bg-blue-50/70 transition text-left"
+      >
+        <div className="w-7 h-7 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+          <Headphones className="w-3.5 h-3.5" />
+        </div>
+        <div className="min-w-0">
+          <div className="text-xs font-semibold text-slate-800">下载原录音</div>
+          <div className="text-[10px] text-slate-400 truncate">
+            WAV 音频 · {item.durationText || formatTime(item.durationSec)}
+          </div>
+        </div>
+      </button>
+
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          handleDownloadMeeting(item, "minutes");
+        }}
+        className="w-full px-3 py-2 flex items-center space-x-2.5 hover:bg-blue-50/70 transition text-left"
+      >
+        <div className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+          <Sparkles className="w-3.5 h-3.5" />
+        </div>
+        <div className="min-w-0">
+          <div className="text-xs font-semibold text-slate-800">下载 AI 纪要</div>
+          <div className="text-[10px] text-slate-400 truncate">Markdown 纪要</div>
+        </div>
+      </button>
+
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          handleDownloadMeeting(item, "transcript");
+        }}
+        className="w-full px-3 py-2 flex items-center space-x-2.5 hover:bg-blue-50/70 transition text-left"
+      >
+        <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+          <FileText className="w-3.5 h-3.5" />
+        </div>
+        <div className="min-w-0">
+          <div className="text-xs font-semibold text-slate-800">下载转写文本</div>
+          <div className="text-[10px] text-slate-400 truncate">
+            TXT 逐字稿 · {item.transcripts.length}段
+          </div>
+        </div>
+      </button>
+    </div>
+  );
 
   // Handle delete meeting
   const handleDeleteMeetingClick = (item: MeetingRecord) => {
@@ -337,7 +532,7 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
       title: activeMeeting.title + " · 纪要",
       type: "agenda",
       header: activeMeeting.title,
-      subHeader: activeMeeting.date || "2026-08-25",
+      subHeader: activeMeeting.date || "2026-11-24",
       badgeStatus: "已定案",
       mainText:
         activeMeeting.summary?.decisions?.[0] ||
@@ -462,8 +657,10 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
 
           {/* Meeting Files List */}
           <div className="flex-1 overflow-y-auto px-4 pb-20 space-y-1">
-            {filteredMeetings.map((item) => {
+            {filteredMeetings.map((item, idx) => {
               const isSelected = item.id === activeMeeting.id;
+              const isDownloadOpen = openDownloadMenuId === item.id;
+              const openUpward = filteredMeetings.length > 3 && idx >= filteredMeetings.length - 2;
               return (
                 <div
                   key={item.id}
@@ -471,7 +668,9 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
                     onSelectMeeting(item.id);
                     setViewMode("detail");
                   }}
-                  className={`group flex items-center justify-between p-2.5 rounded-xl transition cursor-pointer border ${
+                  className={`group relative flex items-center justify-between p-2.5 rounded-xl transition cursor-pointer border ${
+                    isDownloadOpen ? "z-30" : ""
+                  } ${
                     isSelected
                       ? "bg-blue-50/40 border-blue-100 hover:bg-blue-50/70"
                       : "bg-white border-transparent hover:bg-slate-50 hover:border-slate-100"
@@ -511,7 +710,7 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
 
                       <div className="flex items-center space-x-2 text-xs text-slate-400 mt-0.5">
                         <span>{item.creatorName || "张凯"}</span>
-                        <span>{item.date || "08-25 10:02"}</span>
+                        <span>{item.date || "11-24 16:30"}</span>
                         <span className="flex items-center space-x-0.5 text-slate-500 font-mono text-[11px]">
                           <span>▷</span>
                           <span>{item.durationText || formatTime(item.durationSec)}</span>
@@ -525,14 +724,24 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
                     className="flex items-center space-x-1 shrink-0 ml-2"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <button
-                      id={`btn-download-${item.id}`}
-                      onClick={() => handleDownloadMeeting(item)}
-                      className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition"
-                      title="下载纪要 (Markdown)"
-                    >
-                      <Download className="w-4 h-4" />
-                    </button>
+                    <div className="relative" data-download-menu="true">
+                      <button
+                        id={`btn-download-${item.id}`}
+                        onClick={() =>
+                          setOpenDownloadMenuId((prev) => (prev === item.id ? null : item.id))
+                        }
+                        className={`p-1.5 rounded-lg transition ${
+                          isDownloadOpen
+                            ? "bg-blue-50 text-blue-600"
+                            : "text-slate-400 hover:text-blue-600 hover:bg-blue-50"
+                        }`}
+                        title="下载选项"
+                      >
+                        <Download className="w-4 h-4" />
+                      </button>
+
+                      {isDownloadOpen && renderDownloadDropdown(item, openUpward)}
+                    </div>
 
                     <button
                       id={`btn-delete-${item.id}`}
@@ -622,13 +831,23 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
               >
                 <Search className="w-4 h-4" />
               </button>
-              <button
-                onClick={() => handleDownloadMeeting(activeMeeting)}
-                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
-                title="下载/导出纪要"
-              >
-                <Download className="w-4 h-4" />
-              </button>
+              <div className="relative" data-download-menu="true">
+                <button
+                  onClick={() =>
+                    setOpenDownloadMenuId((prev) => (prev === "__detail__" ? null : "__detail__"))
+                  }
+                  className={`p-1.5 rounded-lg transition ${
+                    openDownloadMenuId === "__detail__"
+                      ? "bg-blue-50 text-blue-600"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+                  }`}
+                  title="下载选项"
+                >
+                  <Download className="w-4 h-4" />
+                </button>
+
+                {openDownloadMenuId === "__detail__" && renderDownloadDropdown(activeMeeting, false)}
+              </div>
               <button
                 onClick={() => setShowManualEditMinutesModal(true)}
                 className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
@@ -1021,7 +1240,7 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
                       主题: {activeMeeting.summary?.title || activeMeeting.title}
                     </p>
                     <p className="text-slate-500 font-mono">
-                      时间: {activeMeeting.date?.includes(":") ? `2026-${activeMeeting.date}` : "2026-08-21 18:01:45"}
+                      时间: {activeMeeting.date?.includes(":") ? (activeMeeting.date.length <= 11 ? `2026-${activeMeeting.date}` : activeMeeting.date) : "2026-11-24 14:30:00"}
                     </p>
                     <p className="text-slate-600 leading-relaxed">
                       参与人: {activeMeeting.summary?.attendeesText || "本经, 行空, 张贵锋, 黄菲, 王宁, 鲁超, 张凯, 王奇, 刺魂, 许向征"}
