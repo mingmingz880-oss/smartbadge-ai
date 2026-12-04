@@ -33,6 +33,7 @@ import {
   getStoredMeetings,
   saveStoredMeetings,
   getActiveMeeting,
+  setActiveMeetingId,
   updateActiveMeeting,
   createNewMeeting,
   deleteMeeting,
@@ -349,7 +350,7 @@ export default function App() {
       setMeeting(target);
       setRecordingSeconds(target.durationSec || 0);
       setIsRecording(target.status === "recording");
-      localStorage.setItem("smartbadge_active_meeting_id_v3", target.id);
+      setActiveMeetingId(target.id);
     }
   };
 

@@ -172,16 +172,45 @@ ${transcriptText}
       const ai = getGeminiClient();
       const { text, targetLanguage, sourceLanguage } = req.body;
 
+      const LANG_NAME_MAP: Record<string, string> = {
+        auto: "自动检测语言",
+        zh: "中文",
+        en: "英语",
+        ja: "日语",
+        ko: "韩语",
+        de: "德语",
+        fr: "法语",
+        es: "西班牙语",
+        ru: "俄语",
+      };
+
+      const sourceCode = sourceLanguage || "auto";
+      const targetCode = targetLanguage || "en";
+      const sourceName = LANG_NAME_MAP[sourceCode] || sourceCode;
+      const targetName = LANG_NAME_MAP[targetCode] || targetCode;
+
       if (!ai) {
+        const targetLabel = targetCode.toUpperCase();
+        const rawText = String(text || "");
+        const lines = rawText.split("\n");
+        const translatedLines = lines.map((line) => {
+          const match = line.match(/^(\[\d+\]\s*)(.*)$/);
+          if (match) {
+            return `${match[1]}[${targetLabel}] ${match[2]}`;
+          }
+          return line.trim() ? `[${targetLabel}] ${line}` : line;
+        });
+
         return res.json({
           success: true,
-          translatedText: `[${targetLanguage || "EN"}] ${text}`,
-          sourceLanguage: sourceLanguage || "auto",
-          targetLanguage: targetLanguage || "en"
+          translatedText: translatedLines.join("\n"),
+          sourceLanguage: sourceCode,
+          targetLanguage: targetCode,
         });
       }
 
-      const prompt = `请将以下内容从 ${sourceLanguage || "自动检测语言"} 精确翻译为 ${targetLanguage || "英语"}。保持专业商务与技术术语准确，格式与标点自然。
+      const prompt = `请将以下内容从 ${sourceName} 精确翻译为 ${targetName}。保持专业商务与技术术语准确，格式与标点自然。
+如果原文包含类似 [0]、[1] 的行号前缀，请逐行对应翻译并原样保留每行开头的 [0]、[1] 前缀。
 仅输出翻译后的文本内容，不要包含任何额外说明或解释。
 
 原文：
@@ -197,7 +226,8 @@ ${text}
       res.json({
         success: true,
         translatedText: response.text?.trim() || text,
-        targetLanguage
+        sourceLanguage: sourceCode,
+        targetLanguage: targetCode,
       });
     } catch (err: any) {
       console.error("Translate error:", err);

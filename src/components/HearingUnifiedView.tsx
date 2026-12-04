@@ -42,6 +42,8 @@ import {
   Headphones,
   Maximize2,
   FileSearch,
+  ArrowLeftRight,
+  Loader2,
 } from "lucide-react";
 import {
   MeetingRecord,
@@ -71,15 +73,29 @@ interface HearingUnifiedViewProps {
   onOpenSyncModal: () => void;
 }
 
-const SUPPORTED_LANGUAGES = [
-  { code: "en", name: "英语" },
-  { code: "ja", name: "日语" },
-  { code: "ko", name: "韩语" },
-  { code: "de", name: "德语" },
-  { code: "fr", name: "法语" },
-  { code: "es", name: "西语" },
-  { code: "ru", name: "俄语" },
+const TRANSLATION_LANGUAGES = [
+  { code: "zh", name: "中文", short: "中" },
+  { code: "en", name: "英语", short: "英" },
+  { code: "ja", name: "日语", short: "日" },
+  { code: "ko", name: "韩语", short: "韩" },
+  { code: "de", name: "德语", short: "德" },
+  { code: "fr", name: "法语", short: "法" },
+  { code: "es", name: "西语", short: "西" },
+  { code: "ru", name: "俄语", short: "俄" },
 ];
+
+const SOURCE_LANGUAGES = [
+  { code: "auto", name: "自动检测", short: "自动" },
+  ...TRANSLATION_LANGUAGES,
+];
+
+function getLangName(code: string): string {
+  return SOURCE_LANGUAGES.find((l) => l.code === code)?.name || code.toUpperCase();
+}
+
+function getLangShort(code: string): string {
+  return SOURCE_LANGUAGES.find((l) => l.code === code)?.short || code.toUpperCase();
+}
 
 type DownloadType = "audio" | "minutes" | "transcript";
 
@@ -141,8 +157,8 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
   onPushToBadge,
   onOpenSyncModal,
 }) => {
-  // Page mode: "list" (Screenshot 1) vs "detail" (Screenshot 2, 3)
-  const [viewMode, setViewMode] = useState<"list" | "detail">("list");
+  // Page mode: "list" vs "detail" vs "translate"
+  const [viewMode, setViewMode] = useState<"list" | "detail" | "translate">("list");
 
   // List view filters
   const [listCategory, setListCategory] = useState<"recent" | "my" | "shared" | "favorite">("recent");
@@ -158,10 +174,14 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
   const audioIntervalRef = useRef<any>(null);
 
-  // Translation State
+  // Translation State (dedicated translation page)
+  const [sourceLang, setSourceLang] = useState<string>("zh");
   const [targetLang, setTargetLang] = useState<string>("en");
-  const [showBilingual, setShowBilingual] = useState(true);
-  const [isTranslating, setIsTranslating] = useState(false);
+  const [isRealtimeTranslateEnabled, setIsRealtimeTranslateEnabled] = useState<boolean>(true);
+  const [translationDisplayMode, setTranslationDisplayMode] = useState<"bilingual" | "target_only">("bilingual");
+  const [isTranslating, setIsTranslating] = useState<boolean>(false);
+  const [showLangSettings, setShowLangSettings] = useState<boolean>(false);
+  const lastTranslateKeyRef = useRef<string>("");
 
   // Modals
   const [showAiQaModal, setShowAiQaModal] = useState(false);
@@ -187,9 +207,10 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, [openDownloadMenuId]);
 
-  // Close download dropdown when switching between list and detail views
+  // Close download dropdown & language sheet when switching views
   useEffect(() => {
     setOpenDownloadMenuId(null);
+    setShowLangSettings(false);
   }, [viewMode]);
 
   // AI Q&A State
@@ -233,6 +254,17 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
     }
     return () => clearInterval(audioIntervalRef.current);
   }, [isPlayingAudio, playbackSpeed, totalDurationSec]);
+
+  // Reset playback state when switching meetings
+  useEffect(() => {
+    setCurrentPlaySec(0);
+    setIsPlayingAudio(false);
+  }, [activeMeeting.id]);
+
+  const progressPercent =
+    totalDurationSec > 0
+      ? Math.min(100, Math.max(0, (currentPlaySec / totalDurationSec) * 100))
+      : 0;
 
   // Handle Play/Pause
   const togglePlayAudio = () => {
@@ -426,18 +458,16 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
   };
 
   // Handle AI translation for entire meeting transcripts
-  const handleTranslateAllTranscripts = async (lang: string) => {
-    setIsTranslating(true);
-    setTargetLang(lang);
-    try {
-      const untranslated = activeMeeting.transcripts.filter(
-        (t) => !t.translations || !t.translations[lang]
-      );
-      if (untranslated.length === 0) {
-        setIsTranslating(false);
-        return;
-      }
+  const handleTranslateAllTranscripts = async (srcLang: string, tgtLang: string) => {
+    const untranslated = activeMeeting.transcripts.filter(
+      (t) => !t.translations || !t.translations[tgtLang]
+    );
+    if (untranslated.length === 0) {
+      return;
+    }
 
+    setIsTranslating(true);
+    try {
       const combinedText = untranslated
         .map((t, idx) => `[${idx}] ${t.formattedText || t.rawText}`)
         .join("\n");
@@ -445,24 +475,46 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
       const res = await fetch("/api/ai/translate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: combinedText, targetLanguage: lang }),
+        body: JSON.stringify({
+          text: combinedText,
+          sourceLanguage: srcLang,
+          targetLanguage: tgtLang,
+        }),
       });
       const data = await res.json();
       if (data.success && data.translatedText) {
-        const lines = data.translatedText.split("\n");
-        const updatedTranscripts = activeMeeting.transcripts.map((seg) => {
-          const translatedLine =
-            lines.find((l: string) => l.includes(seg.formattedText.substring(0, 10))) ||
-            `[${lang.toUpperCase()}] ${seg.formattedText}`;
-          return {
-            ...seg,
-            translations: {
-              ...(seg.translations || {}),
-              [lang]: seg.translations?.[lang] || translatedLine.replace(/^\[\d+\]\s*/, ""),
-            },
-          };
+        const lines = String(data.translatedText).split("\n");
+        const translatedByIdx = new Map<number, string>();
+        lines.forEach((line: string) => {
+          const match = line.match(/^\[(\d+)\]\s*(.*)$/);
+          if (match) {
+            translatedByIdx.set(Number(match[1]), match[2]);
+          }
         });
-        onUpdateMeeting((m) => ({ ...m, transcripts: updatedTranscripts }));
+
+        const translatedById = new Map<string, string>();
+        untranslated.forEach((seg, idx) => {
+          const rawLine =
+            translatedByIdx.get(idx) ??
+            lines[idx]?.replace(/^\[\d+\]\s*/, "") ??
+            `[${tgtLang.toUpperCase()}] ${seg.formattedText || seg.rawText}`;
+          translatedById.set(seg.id, rawLine);
+        });
+
+        onUpdateMeeting((m) => ({
+          ...m,
+          transcripts: m.transcripts.map((seg) => {
+            const nextText = translatedById.get(seg.id);
+            if (!nextText) return seg;
+            return {
+              ...seg,
+              translations: {
+                ...(seg.translations || {}),
+                [tgtLang]: seg.translations?.[tgtLang] || nextText,
+              },
+            };
+          }),
+        }));
       }
     } catch (err) {
       console.error("Translation error:", err);
@@ -470,6 +522,145 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
       setIsTranslating(false);
     }
   };
+
+  const handleSourceLangChange = (nextSource: string) => {
+    lastTranslateKeyRef.current = "";
+    setSourceLang(nextSource);
+    if (nextSource !== "auto" && nextSource === targetLang) {
+      setTargetLang(nextSource === "zh" ? "en" : "zh");
+    }
+  };
+
+  const handleTargetLangChange = (nextTarget: string) => {
+    lastTranslateKeyRef.current = "";
+    setTargetLang(nextTarget);
+    if (nextTarget === sourceLang) {
+      setSourceLang(nextTarget === "zh" ? "en" : "zh");
+    }
+  };
+
+  const handleSwapLanguages = () => {
+    lastTranslateKeyRef.current = "";
+    if (sourceLang === "auto") {
+      setSourceLang(targetLang);
+      setTargetLang(targetLang === "zh" ? "en" : "zh");
+      return;
+    }
+    const prevSource = sourceLang;
+    setSourceLang(targetLang);
+    setTargetLang(prevSource);
+  };
+
+  // Auto-translate untranslated segments whenever on the translation page and active
+  useEffect(() => {
+    if (viewMode !== "translate" || !isRealtimeTranslateEnabled) {
+      lastTranslateKeyRef.current = "";
+      return;
+    }
+    const untranslated = activeMeeting.transcripts.filter(
+      (t) => !t.translations || !t.translations[targetLang]
+    );
+    if (untranslated.length === 0) return;
+
+    const reqKey = `${activeMeeting.id}:${sourceLang}:${targetLang}:${untranslated
+      .map((t) => t.id)
+      .join(",")}`;
+    if (lastTranslateKeyRef.current === reqKey) return;
+    lastTranslateKeyRef.current = reqKey;
+
+    handleTranslateAllTranscripts(sourceLang, targetLang);
+  }, [
+    viewMode,
+    isRealtimeTranslateEnabled,
+    sourceLang,
+    targetLang,
+    activeMeeting.id,
+    activeMeeting.transcripts.length,
+  ]);
+
+  // Export translated text (bilingual or target-only)
+  const handleDownloadTranslatedText = () => {
+    const header = `${activeMeeting.title} · 实时翻译 (${getLangName(sourceLang)} → ${getLangName(targetLang)})\n记录日期：${activeMeeting.date || "2026-11-24"}\n${"=".repeat(36)}\n\n`;
+    const body =
+      activeMeeting.transcripts.length > 0
+        ? activeMeeting.transcripts
+            .map((seg) => {
+              const sourceText = seg.formattedText || seg.rawText;
+              const translated = seg.translations?.[targetLang] || `[未翻译] ${sourceText}`;
+              if (translationDisplayMode === "target_only") {
+                return `[${seg.timestamp}] ${seg.speakerName}: ${translated}`;
+              }
+              return `[${seg.timestamp}] ${seg.speakerName}:\n原文：${sourceText}\n译文（${getLangName(targetLang)}）：${translated}`;
+            })
+            .join("\n\n")
+        : "暂无翻译内容";
+
+    const blob = new Blob([header + body], { type: "text/plain;charset=utf-8" });
+    triggerBlobDownload(blob, `${activeMeeting.title}_${getLangName(targetLang)}译文.txt`);
+    showToast(`🌐 已导出《${activeMeeting.title}》${getLangName(targetLang)}译文`);
+  };
+
+  // Determine the active segment for the live real-time translation display box
+  const activeRealtimeSegment = (() => {
+    const list = activeMeeting.transcripts;
+    if (list.length === 0) return null;
+    if (isRecording) return list[list.length - 1];
+    if (isPlayingAudio || currentPlaySec > 0) {
+      const matched = list.filter((s) => s.timeSec <= currentPlaySec);
+      return matched.length > 0 ? matched[matched.length - 1] : list[0];
+    }
+    return list[0];
+  })();
+
+  // Reusable layered audio progress bar with visible fill, segment ticks, and thumb
+  const renderAudioProgressBar = (inputId: string) => (
+    <div className="px-1.5">
+      <div className="relative w-full h-4 flex items-center">
+        <div className="relative w-full h-1.5 rounded-full bg-slate-200 overflow-visible">
+          {/* Played blue fill */}
+          <div
+            className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 transition-[width] duration-150"
+            style={{ width: `${progressPercent}%` }}
+          />
+
+          {/* Segment timeline ticks */}
+          {totalDurationSec > 0 &&
+            activeMeeting.transcripts.map((seg) => {
+              const tickPct = Math.min(100, Math.max(0, (seg.timeSec / totalDurationSec) * 100));
+              const isPlayedTick = tickPct <= progressPercent;
+              return (
+                <span
+                  key={seg.id}
+                  className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-1 h-1 rounded-full pointer-events-none ${
+                    isPlayedTick ? "bg-white/90" : "bg-blue-300/80"
+                  }`}
+                  style={{ left: `${tickPct}%` }}
+                />
+              );
+            })}
+
+          {/* Visible playhead thumb */}
+          <div
+            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-white border-2 border-blue-600 shadow-sm pointer-events-none transition-[left] duration-150"
+            style={{ left: `${progressPercent}%` }}
+          />
+        </div>
+
+        {/* Interactive range overlay */}
+        <input
+          id={inputId}
+          type="range"
+          min={0}
+          max={totalDurationSec}
+          step={1}
+          value={currentPlaySec}
+          onChange={(e) => handleSeek(Number(e.target.value))}
+          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+          aria-label="音频播放进度"
+        />
+      </div>
+    </div>
+  );
 
   // Handle snapshot marker & image transcription integration
   const handleCapturePhotoMarker = async () => {
@@ -861,20 +1052,13 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
           {/* Compact Audio Player Card (Screenshot 2 Player Card) */}
           <div className="mx-3 mt-2 p-3 bg-slate-50/90 border border-slate-200/80 rounded-2xl shadow-xs shrink-0">
             {/* Progress Slider Bar */}
-            <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 mb-1">
-              <span>{formatTime(currentPlaySec)}</span>
+            <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 mb-0.5">
+              <span className="text-blue-600 font-semibold">{formatTime(currentPlaySec)}</span>
               <span>{activeMeeting.durationText || formatTime(totalDurationSec)}</span>
             </div>
 
-            <div className="relative mb-2">
-              <input
-                type="range"
-                min={0}
-                max={totalDurationSec}
-                value={currentPlaySec}
-                onChange={(e) => handleSeek(Number(e.target.value))}
-                className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
-              />
+            <div className="relative mb-1.5">
+              {renderAudioProgressBar("slider-detail-progress")}
             </div>
 
             {/* Controls Row */}
@@ -972,35 +1156,25 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
           {/* Sub-Tab 1: 转写 (Transcription · 支持拍照原图直接嵌入与图像转写) */}
           {detailSubTab === "transcripts" && (
             <div className="flex-1 flex flex-col h-full overflow-hidden relative bg-white">
-              {/* Quick Action Toolbar: Translation / Snapshot / Manual Edit */}
+              {/* Quick Action Toolbar: Real-time Translation Page Entry / Snapshot / Manual Edit */}
               <div className="px-3 py-1.5 bg-slate-50/90 border-b border-slate-200/70 flex items-center justify-between text-xs shrink-0 gap-1.5 overflow-x-auto select-none">
                 <div className="flex items-center space-x-1.5 shrink-0">
-                  {/* Language Selector */}
-                  <div className="flex items-center space-x-1 bg-white border border-slate-200 px-2 py-1 rounded-lg text-slate-700 whitespace-nowrap shadow-2xs">
-                    <Languages className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                    <select
-                      value={targetLang}
-                      onChange={(e) => handleTranslateAllTranscripts(e.target.value)}
-                      className="bg-transparent text-[11px] font-medium text-slate-800 focus:outline-none cursor-pointer whitespace-nowrap"
-                    >
-                      {SUPPORTED_LANGUAGES.map((l) => (
-                        <option key={l.code} value={l.code}>
-                          {l.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {/* Bilingual Subtitles Toggle */}
+                  {/* Real-time Translation Page Entry Button */}
                   <button
-                    onClick={() => setShowBilingual(!showBilingual)}
-                    className={`px-2 py-1 rounded-lg text-[11px] font-medium transition border whitespace-nowrap shadow-2xs ${
-                      showBilingual
-                        ? "bg-blue-50 text-blue-700 border-blue-200 font-semibold"
-                        : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                    }`}
+                    id="btn-realtime-translate"
+                    onClick={() => {
+                      setIsRealtimeTranslateEnabled(true);
+                      setViewMode("translate");
+                    }}
+                    className="flex items-center space-x-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium transition border whitespace-nowrap shadow-2xs active:scale-95 bg-white text-slate-700 border-slate-200 hover:bg-blue-50/70 hover:border-blue-200 hover:text-blue-700"
+                    title="进入独立实时翻译页面"
                   >
-                    {showBilingual ? "双语: 开" : "双语: 关"}
+                    <Languages className="w-3.5 h-3.5 shrink-0 text-blue-600" />
+                    <span className="whitespace-nowrap">实时翻译</span>
+                    <span className="text-[10px] font-mono text-blue-600 bg-blue-50 px-1.5 py-0.2 rounded">
+                      {getLangShort(sourceLang)}→{getLangShort(targetLang)}
+                    </span>
+                    <ChevronRight className="w-3 h-3 shrink-0 text-slate-400" />
                   </button>
                 </div>
 
@@ -1114,17 +1288,10 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
                           </div>
                         </div>
 
-                        {/* Speech Text Content */}
+                        {/* Speech Text Content (Pure Transcription) */}
                         <p className="text-sm text-slate-800 leading-relaxed pl-8">
                           {seg.formattedText || seg.rawText}
                         </p>
-
-                        {/* Bilingual Translation */}
-                        {showBilingual && seg.translations && seg.translations[targetLang] && (
-                          <p className="text-xs text-slate-500 mt-1 pl-8 italic border-l-2 border-blue-200 ml-8 leading-relaxed">
-                            {seg.translations[targetLang]}
-                          </p>
-                        )}
 
                         {/* Direct Embedded Original Captured Image & Image Transcription Block */}
                         {linkedImage && (
@@ -1211,12 +1378,6 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
                                 </div>
                               )}
 
-                              {/* Dual subtitle for image transcript if enabled */}
-                              {showBilingual && (
-                                <div className="text-[11px] text-slate-500 italic border-t border-blue-100 pt-1.5">
-                                  [EN] Multimodal snapshot transcribed: Whiteboard notes and technical diagram extracted with high accuracy.
-                                </div>
-                              )}
                             </div>
                           </div>
                         )}
@@ -1355,6 +1516,421 @@ export const HearingUnifiedView: React.FC<HearingUnifiedViewProps> = ({
                   </div>
                 </div>
               )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* VIEW 3: DEDICATED REAL-TIME TRANSLATION PAGE (独立实时翻译页面) */}
+      {/* ========================================================================= */}
+      {viewMode === "translate" && (
+        <div className="flex-1 flex flex-col h-full overflow-hidden bg-slate-50">
+          {/* Top Navigation Header */}
+          <div className="px-3 py-2.5 flex items-center justify-between border-b border-slate-200/80 bg-white shrink-0">
+            <button
+              id="btn-translate-back"
+              onClick={() => {
+                setViewMode("detail");
+                setDetailSubTab("transcripts");
+              }}
+              className="flex items-center space-x-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 px-2 py-1 -ml-1 rounded-lg text-xs font-medium transition shrink-0"
+              title="返回转写页面"
+            >
+              <ChevronLeft className="w-4 h-4" />
+              <span>返回转写</span>
+            </button>
+
+            <div className="flex-1 px-2 text-center min-w-0">
+              <div className="font-bold text-sm text-slate-900">实时翻译</div>
+              <div className="text-[10px] text-slate-400 truncate">{activeMeeting.title}</div>
+            </div>
+
+            <button
+              id="btn-export-translation"
+              onClick={handleDownloadTranslatedText}
+              className="p-1.5 text-slate-600 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition shrink-0"
+              title="导出译文 (TXT)"
+            >
+              <Download className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Compact Single-Row Control Strip */}
+          <div
+            id="panel-realtime-translate"
+            className="px-3 py-2 bg-white border-b border-slate-100 flex items-center justify-between gap-2 shrink-0"
+          >
+            {/* Left: On-demand Language Pair Settings Entry */}
+            <button
+              id="btn-lang-settings"
+              type="button"
+              onClick={() => setShowLangSettings(true)}
+              className="flex items-center space-x-1.5 bg-slate-50 hover:bg-blue-50/70 text-slate-700 hover:text-blue-700 border border-slate-200 hover:border-blue-200 px-2.5 py-1 rounded-xl text-[11px] font-semibold transition min-w-0 active:scale-95"
+              title="设置翻译源语言与目标语言"
+            >
+              <Languages className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span className="truncate">
+                {getLangName(sourceLang)} → {getLangName(targetLang)}
+              </span>
+              <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+            </button>
+
+            {/* Center: Display Mode Segmented Switch */}
+            <div className="inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200/70 shrink-0">
+              <button
+                type="button"
+                onClick={() => setTranslationDisplayMode("bilingual")}
+                className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition ${
+                  translationDisplayMode === "bilingual"
+                    ? "bg-white text-blue-600 shadow-2xs"
+                    : "text-slate-500 hover:text-slate-700"
+                }`}
+              >
+                双语
+              </button>
+              <button
+                type="button"
+                onClick={() => setTranslationDisplayMode("target_only")}
+                className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition ${
+                  translationDisplayMode === "target_only"
+                    ? "bg-white text-blue-600 shadow-2xs"
+                    : "text-slate-500 hover:text-slate-700"
+                }`}
+              >
+                仅译文
+              </button>
+            </div>
+
+            {/* Right: Stop / Start Live Translation Status */}
+            <button
+              id="btn-toggle-realtime-translate"
+              type="button"
+              onClick={() => setIsRealtimeTranslateEnabled((prev) => !prev)}
+              className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[10px] font-semibold transition border shrink-0 active:scale-95 ${
+                isRealtimeTranslateEnabled
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
+                  : "bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200/70"
+              }`}
+              title={isRealtimeTranslateEnabled ? "点击停止实时翻译" : "点击开始实时翻译"}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isRealtimeTranslateEnabled ? "bg-emerald-500 animate-pulse" : "bg-slate-400"
+                }`}
+              />
+              <span>{isRealtimeTranslateEnabled ? "实时中" : "已停止"}</span>
+            </button>
+          </div>
+
+          {/* Live Simultaneous Translation Spotlight Card */}
+          <div
+            id="realtime-translation-display"
+            className="mx-3 mt-2.5 rounded-2xl bg-gradient-to-br from-blue-50 via-sky-50/80 to-indigo-50/60 text-slate-800 p-3 space-y-1.5 shadow-xs border border-blue-200/80 shrink-0"
+          >
+            <div className="flex items-center justify-between text-[10px]">
+              <div className="flex items-center space-x-1.5 font-semibold">
+                <span
+                  className={`px-1.5 py-0.2 rounded font-mono ${
+                    isRealtimeTranslateEnabled
+                      ? "bg-blue-600 text-white"
+                      : "bg-slate-200 text-slate-600"
+                  }`}
+                >
+                  {isRealtimeTranslateEnabled ? "LIVE" : "STOPPED"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowLangSettings(true)}
+                  className="text-blue-700 hover:text-blue-800 underline decoration-blue-300 underline-offset-2 transition"
+                  title="点击切换翻译语言"
+                >
+                  {getLangName(sourceLang)} → {getLangName(targetLang)}
+                </button>
+              </div>
+              {activeRealtimeSegment && (
+                <span className="text-slate-400 font-mono">
+                  {activeRealtimeSegment.speakerName} · {activeRealtimeSegment.timestamp}
+                </span>
+              )}
+            </div>
+
+            {!isRealtimeTranslateEnabled ? (
+              <p className="text-xs text-slate-500 py-1">
+                实时翻译已停止，点击底部「开始翻译」即可恢复同步译文显示
+              </p>
+            ) : activeRealtimeSegment ? (
+              <div className="space-y-1">
+                {translationDisplayMode === "bilingual" && (
+                  <p className="text-[11px] text-slate-500 leading-snug line-clamp-2">
+                    {activeRealtimeSegment.formattedText || activeRealtimeSegment.rawText}
+                  </p>
+                )}
+                <div className="text-sm font-semibold text-slate-900 leading-relaxed">
+                  {isTranslating && !activeRealtimeSegment.translations?.[targetLang] ? (
+                    <span className="inline-flex items-center space-x-1.5 text-blue-600 text-xs">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>正在实时翻译为{getLangName(targetLang)}...</span>
+                    </span>
+                  ) : (
+                    activeRealtimeSegment.translations?.[targetLang] ||
+                    `[${getLangName(targetLang)}] ${
+                      activeRealtimeSegment.formattedText || activeRealtimeSegment.rawText
+                    }`
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 py-1">
+                等待语音输入，开启录音或播放后将在此实时显示{getLangName(targetLang)}译文
+              </p>
+            )}
+          </div>
+
+          {/* Translated Transcript Stream */}
+          <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5 pb-4">
+            {activeMeeting.transcripts.length === 0 ? (
+              <div className="text-center py-12 text-slate-400 text-sm bg-white rounded-2xl border border-slate-100">
+                暂无可翻译的发言内容，点击下方麦克风开始实时录音翻译
+              </div>
+            ) : (
+              activeMeeting.transcripts.map((seg) => {
+                const speaker =
+                  activeMeeting.speakers.find((s) => s.id === seg.speakerId) || {
+                    name: seg.speakerName,
+                    role: "发言人",
+                    color: "#2563EB",
+                  };
+
+                const isCurrentPlaying =
+                  seg.id === activeRealtimeSegment?.id && (isPlayingAudio || currentPlaySec > 0);
+
+                const translatedText = seg.translations?.[targetLang];
+
+                return (
+                  <div
+                    key={seg.id}
+                    onClick={() => handleSeek(seg.timeSec)}
+                    className={`rounded-2xl p-3 border transition cursor-pointer ${
+                      isCurrentPlaying
+                        ? "bg-blue-50/70 border-blue-200 shadow-2xs"
+                        : "bg-white border-slate-200/70 hover:border-blue-200"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1.5">
+                      <div className="flex items-center space-x-2">
+                        <div className="w-5 h-5 rounded-full bg-blue-100 text-blue-700 flex items-center justify-center font-bold text-[10px] shrink-0 overflow-hidden border border-blue-200">
+                          {speaker.avatar ? (
+                            <img
+                              src={speaker.avatar}
+                              alt={speaker.name}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            speaker.name.substring(0, 2)
+                          )}
+                        </div>
+                        <span className="font-semibold text-xs text-slate-800">
+                          {speaker.name}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {seg.timestamp}
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-medium text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded">
+                        {getLangName(targetLang)}
+                      </span>
+                    </div>
+
+                    {translationDisplayMode === "target_only" ? (
+                      translatedText ? (
+                        <p className="text-sm text-slate-900 font-medium leading-relaxed">
+                          {translatedText}
+                        </p>
+                      ) : (
+                        <div className="space-y-1">
+                          <p className="text-xs text-slate-400 leading-relaxed">
+                            {seg.formattedText || seg.rawText}
+                          </p>
+                          {isTranslating && (
+                            <span className="inline-flex items-center space-x-1 text-[11px] text-blue-500">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>正在翻译为{getLangName(targetLang)}...</span>
+                            </span>
+                          )}
+                        </div>
+                      )
+                    ) : (
+                      <div className="space-y-1.5">
+                        <p className="text-xs text-slate-500 leading-relaxed">
+                          {seg.formattedText || seg.rawText}
+                        </p>
+                        <div className="pt-1.5 border-t border-slate-100">
+                          {translatedText ? (
+                            <p className="text-sm text-slate-900 font-medium leading-relaxed">
+                              {translatedText}
+                            </p>
+                          ) : isTranslating ? (
+                            <span className="inline-flex items-center space-x-1 text-[11px] text-blue-500">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>正在实时翻译...</span>
+                            </span>
+                          ) : (
+                            <p className="text-xs text-slate-400 italic">
+                              {isRealtimeTranslateEnabled ? "等待翻译..." : "翻译已停止"}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Bottom Stop / Start Translation Action Bar */}
+          <div className="px-4 py-3 bg-white border-t border-slate-200/80 shrink-0">
+            <button
+              id="btn-bottom-toggle-translate"
+              type="button"
+              onClick={() => setIsRealtimeTranslateEnabled((prev) => !prev)}
+              className={`w-full py-2.5 rounded-xl text-xs font-bold flex items-center justify-center space-x-2 transition active:scale-[0.99] ${
+                isRealtimeTranslateEnabled
+                  ? "bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200"
+                  : "bg-blue-600 hover:bg-blue-700 text-white shadow-sm"
+              }`}
+            >
+              {isRealtimeTranslateEnabled ? (
+                <>
+                  <Square className="w-3.5 h-3.5 fill-rose-600" />
+                  <span>停止翻译</span>
+                </>
+              ) : (
+                <>
+                  <Languages className="w-4 h-4" />
+                  <span>开始翻译</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* On-Demand Language Settings Bottom Sheet */}
+          {showLangSettings && (
+            <div
+              onClick={() => setShowLangSettings(false)}
+              className="absolute inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end justify-center"
+            >
+              <div
+                id="modal-lang-settings"
+                onClick={(e) => e.stopPropagation()}
+                className="w-full bg-white rounded-t-3xl shadow-2xl p-4 space-y-4 border-t border-slate-100 animate-in slide-in-from-bottom duration-200"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center space-x-2">
+                    <div className="w-7 h-7 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                      <Languages className="w-4 h-4" />
+                    </div>
+                    <h3 className="font-bold text-sm text-slate-900">翻译语言设置</h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowLangSettings(false)}
+                    className="p-1 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition"
+                    title="关闭"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Source & Target Language Selectors */}
+                <div className="flex items-center gap-2">
+                  <div className="flex-1 min-w-0 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                    <div className="text-[10px] text-slate-400 font-medium mb-0.5">源语言</div>
+                    <select
+                      id="select-source-lang"
+                      value={sourceLang}
+                      onChange={(e) => handleSourceLangChange(e.target.value)}
+                      className="w-full bg-transparent text-xs font-semibold text-slate-800 focus:outline-none cursor-pointer"
+                    >
+                      {SOURCE_LANGUAGES.map((l) => (
+                        <option key={l.code} value={l.code}>
+                          {l.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <button
+                    id="btn-swap-langs"
+                    type="button"
+                    onClick={handleSwapLanguages}
+                    className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-500 hover:text-blue-600 hover:border-blue-300 hover:bg-blue-50/50 transition shrink-0 active:scale-95"
+                    title="互换源语言与目标语言"
+                  >
+                    <ArrowLeftRight className="w-4 h-4" />
+                  </button>
+
+                  <div className="flex-1 min-w-0 bg-blue-50/50 border border-blue-200 rounded-xl px-3 py-2">
+                    <div className="text-[10px] text-blue-600 font-medium mb-0.5">目标语言</div>
+                    <select
+                      id="select-target-lang"
+                      value={targetLang}
+                      onChange={(e) => handleTargetLangChange(e.target.value)}
+                      className="w-full bg-transparent text-xs font-semibold text-blue-700 focus:outline-none cursor-pointer"
+                    >
+                      {TRANSLATION_LANGUAGES.map((l) => (
+                        <option key={l.code} value={l.code}>
+                          {l.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Quick Common Language Pairs */}
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-medium text-slate-400">常用语言组合</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { src: "zh", tgt: "en", label: "中文 → 英语" },
+                      { src: "en", tgt: "zh", label: "英语 → 中文" },
+                      { src: "zh", tgt: "ja", label: "中文 → 日语" },
+                      { src: "zh", tgt: "ko", label: "中文 → 韩语" },
+                      { src: "auto", tgt: "en", label: "自动 → 英语" },
+                    ].map((preset) => {
+                      const isActive = sourceLang === preset.src && targetLang === preset.tgt;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            lastTranslateKeyRef.current = "";
+                            setSourceLang(preset.src);
+                            setTargetLang(preset.tgt);
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition ${
+                            isActive
+                              ? "bg-blue-600 text-white border-blue-600"
+                              : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-blue-50/60 hover:text-blue-700"
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <button
+                  id="btn-lang-settings-done"
+                  type="button"
+                  onClick={() => setShowLangSettings(false)}
+                  className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm transition active:scale-[0.99]"
+                >
+                  完成
+                </button>
+              </div>
             </div>
           )}
         </div>
